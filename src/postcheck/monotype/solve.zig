@@ -5922,6 +5922,33 @@ pub const InstGraph = struct {
 
     /// Read every field cell from a record-shaped live node without creating
     /// a temporary Monotype view.
+    /// The fields of the record a codec representation's shape argument
+    /// denotes, read through named backings (design.md "Codec
+    /// Representations"): present exactly when the shape is a record whose row
+    /// is closed, or the empty record. Null while the shape is unresolved or
+    /// its row is open, and for every shape that is no record.
+    pub fn codecShapeRecordFields(self: *InstGraph, shape: NodeId) Allocator.Error!?[]const InstField {
+        var node = shape;
+        while (true) {
+            switch (try self.content(node)) {
+                .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
+                .named => |named| {
+                    node = (named.backing.get() orelse return null).node;
+                },
+                .record => {
+                    const row = try self.flattenRecordRow(node);
+                    return switch (try self.content(row.ext)) {
+                        .empty_record => row.fields,
+                        .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
+                        .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .erased, .zst, .hole, .named => null,
+                    };
+                },
+                .empty_record, .zst => return &.{},
+                .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .empty_tag_union, .erased, .hole => return null,
+            }
+        }
+    }
+
     pub fn recordNodes(self: *InstGraph, raw_record: NodeId) Allocator.Error!RecordNodes {
         const structural = try self.shapeRoot(raw_record, "record", .inspectable);
         const structural_content = (try self.content(structural));
