@@ -389,9 +389,9 @@ pub fn functionUnitKey(ordinary: Key) Key {
 }
 
 /// The bytes of an export record with no return conditions, outcome rows or
-/// needs: its identity, four 64-bit masks, four flags, and its condition
+/// needs: its identity, six 64-bit masks, six flags, and its condition
 /// count, outcome-word count, needs length and template position.
-const min_export_record_size = 32 + 4 * @sizeOf(u64) + 4 + 4 * @sizeOf(u32);
+const min_export_record_size = 32 + 6 * @sizeOf(u64) + 6 + 4 * @sizeOf(u32);
 
 /// The bytes of an expect-site or test-root record: a digest and two words.
 const table_record_size = 32 + 2 * @sizeOf(u32);
@@ -847,6 +847,16 @@ test "a count larger than the bytes behind it is a miss, not an allocation" {
         std.mem.writeInt(u32, damaged[offset..][0..4], std.math.maxInt(u32), .little);
         try std.testing.expectError(error.InvalidEntry, decode(gpa, damaged));
     }
+}
+
+test "an export record with no conditions, outcomes or needs takes exactly its minimum size" {
+    const gpa = std.testing.allocator;
+    const empty = try encode(gpa, .{ .exports = &.{}, .exports_digest = try exportRecordsDigest(gpa, &.{}), .hosted_symbols = &.{}, .pieces = "" });
+    defer gpa.free(empty);
+    const records: []const ExportRecord = &.{.{ .identity = @splat(4), .rc_borrowed_params = 0, .rc_ret_lenders = 0, .rc_read_only_params = 0, .rc_ret_unique_fields = 0, .rc_ret_borrowed = false, .rc_ret_unique = false, .may_leave_pending = false, .tail_carry = false, .rc_ret_conditions = &.{} }};
+    const one = try encode(gpa, .{ .exports = records, .exports_digest = try exportRecordsDigest(gpa, records), .hosted_symbols = &.{}, .pieces = "" });
+    defer gpa.free(one);
+    try std.testing.expectEqual(@as(usize, min_export_record_size), one.len - empty.len);
 }
 
 test "function unit variants preserve content addressing and separate ordinary objects" {
