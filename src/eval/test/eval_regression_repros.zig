@@ -500,6 +500,40 @@ const refcounted_var_reassigned_in_guard_of_alternatives: TestCase = .{
 
 const regression_cases = [_]TestCase{
     .{
+        // One call lends a list at a borrowed position and hands the same
+        // list over at an owned position. The borrowed position needs the
+        // list alive for the whole call, so the caller retains for the owned
+        // position instead of moving its only reference there. A move would
+        // let `List.set` write in place into the list `kept` still reads.
+        .name = "a list lent and handed over by one call stays intact for the lent position",
+        .source_kind = .module,
+        .source =
+        \\labels : U64 -> List(Str)
+        \\labels = |n| {
+        \\    var $out = List.with_capacity(n)
+        \\    var $i = 0
+        \\    while $i < n {
+        \\        $out = $out.append("label ${$i.to_str()}")
+        \\        $i = $i + 1
+        \\    }
+        \\    $out
+        \\}
+        \\
+        \\relabel : List(Str), List(Str) -> Str
+        \\relabel = |kept, given| {
+        \\    changed = List.set(given, 0, "changed") ?? []
+        \\    "${kept.first() ?? "none"} ${changed.first() ?? "none"}"
+        \\}
+        \\
+        \\main : Str
+        \\main = {
+        \\    names = labels(2)
+        \\    relabel(names, names)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "\"label 0 changed\"" },
+    },
+    .{
         // `Str.from_utf8_lossy` returns independently owned storage. The Wasm
         // lowering must not reinterpret the consumed List allocation as the
         // returned Str, because ARC releases the List independently.

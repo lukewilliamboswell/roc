@@ -6448,6 +6448,36 @@ const Inserter = struct {
         return shared[position];
     }
 
+    /// True when another position of a direct call lends the ownership
+    /// place of the operand at `position`: a refcounted operand at a
+    /// position `callee_sig` borrows, whose place is the same. The callee
+    /// reads a lent place for the whole call, so it must stay alive past
+    /// anything the callee does with an owned position's unit. An operand
+    /// take carries its container's field unit into its position, which no
+    /// longer borrows, so it lends nothing.
+    fn placeLentAtOtherPosition(
+        self: *Inserter,
+        call_stmt: ?LIR.CFStmtId,
+        callee_sig: arc_sig.RcSig,
+        span: LIR.LocalSpan,
+        position: usize,
+    ) ResourceError!bool {
+        if (!try self.groupSharesOtherOperand(span, position)) return false;
+        const locals = self.store.getLocalSpan(span);
+        const place = self.ownershipPlaceLeader(GuardedList.at(locals, position));
+        for (0..GuardedList.borrowLen(locals)) |other| {
+            if (other == position) continue;
+            if (callee_sig.paramMode(other) != .borrowed) continue;
+            const other_local = GuardedList.at(locals, other);
+            if (!self.localContainsRefcounted(other_local)) continue;
+            if (call_stmt) |stmt_id| {
+                if (self.operandTakeForEmission(stmt_id, other) != null) continue;
+            }
+            if (self.ownershipPlaceLeader(other_local) == place) return true;
+        }
+        return false;
+    }
+
     fn procParamCanUseUniqueSeed(
         self: *const Inserter,
         proc_id: LIR.LirProcSpecId,
@@ -7382,7 +7412,8 @@ const Inserter = struct {
                 try self.groupSharesOtherOperand(span, position);
             const can_transfer = owned.contains(owner) and
                 (!used_after_call or restitution != null) and
-                !projected_alias_conflict;
+                !projected_alias_conflict and
+                !try self.placeLentAtOtherPosition(call_stmt, callee_sig, span, position);
             if (used_after_call and restitution != null) outcome_required = true;
             if (restitution == null or !can_transfer) outcome_admissible = false;
         }
@@ -7510,7 +7541,14 @@ const Inserter = struct {
                 null;
             const projected_alias_conflict = self.ownership.isProjection(local) and
                 try self.groupSharesOtherOperand(span, position);
-            const can_transfer = owned.contains(owner) and (!used_after_call or restitution != null) and !projected_alias_conflict;
+            // Another position of this call may lend the same place to the
+            // callee, which reads it for the whole call. Moving the caller's
+            // unit here would let the callee end it while the lent position
+            // still reads it, so the caller retains for this position and
+            // releases its own unit after the call.
+            const lent_elsewhere = try self.placeLentAtOtherPosition(call_stmt, callee_sig, span, position);
+            const can_transfer = owned.contains(owner) and (!used_after_call or restitution != null) and
+                !projected_alias_conflict and !lent_elsewhere;
             if (restitution) |claim| try self.setOutcomeRestoration(claim, can_transfer);
 
             if (can_transfer) {
@@ -20917,6 +20955,72 @@ test "RC borrowed alias transfers its nearest owned carrier" {
     try testing.expect(solution.isBorrowed(borrowed_alias));
     try testing.expectEqual(owned_alias, solution.unitLocalOf(borrowed_alias));
     _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+}
+
+test "RC operand lent and handed over by one call is retained for the owned position" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    // callee(lent, given) {
+    //     length = str_count_utf8_bytes(lent)
+    //     other = "other"
+    //     pair = struct(given, other)
+    //     ret pair
+    // }
+    // borrows `lent` and owns `given`, which it stores.
+    const lent = try f.local(.str);
+    const given = try f.local(.str);
+    const length = try f.local(.u64);
+    const other = try f.local(.str);
+    const pair = try f.local(f.pair_str);
+    const callee_ret = try f.ret(pair);
+    const store_given = try f.assignStruct(pair, &.{ given, other }, callee_ret);
+    const make_other = try f.assignStr(other, "other", store_given);
+    const read = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = length,
+        .op = .str_count_utf8_bytes,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.str_count_utf8_bytes.rcEffect()),
+        .args = try f.span(&.{lent}),
+        .next = make_other,
+    } }, .test_fixture);
+    const callee = try f.addProc(&.{ lent, given }, read, f.pair_str);
+
+    // value = "shared"; result = callee(value, value); ret result
+    // The call is the value's last use, but its first position reads the
+    // value for the whole call, so the caller's only unit cannot move into
+    // the second position: the callee could end it while still reading it.
+    const value = try f.local(.str);
+    const result = try f.local(f.pair_str);
+    const ret = try f.ret(result);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try f.span(&.{ value, value }),
+        .next = ret,
+    } }, .test_fixture);
+    const body = try f.assignStr(value, "shared", call);
+    const caller = try f.addProc(&.{}, body, f.pair_str);
+    try f.run();
+
+    const callee_sig: arc_sig.RcSig = .{ .borrowed_params = @intCast(f.store.getProcSpecImmediate(callee).rc_borrowed_params) };
+    try testing.expectEqual(arc_sig.Mode.borrowed, callee_sig.paramMode(0));
+    try testing.expectEqual(arc_sig.Mode.owned, callee_sig.paramMode(1));
+    // One retain for the owned position before the call, and the caller's
+    // own unit released after it.
+    try f.expectRc(value, 1, 1, 0);
+    var order = std.ArrayList(u8).empty;
+    defer order.deinit(testing.allocator);
+    var cursor: ?LIR.CFStmtId = f.store.getProcSpecImmediate(caller).body.get().?;
+    while (cursor) |stmt_id| {
+        const stmt = f.store.getCFStmtImmediate(stmt_id).*;
+        switch (stmt) {
+            .incref => |rc| if (rc.value == value) try order.append(testing.allocator, 'i'),
+            .decref => |rc| if (rc.value == value) try order.append(testing.allocator, 'd'),
+            .assign_call => try order.append(testing.allocator, 'c'),
+            else => {},
+        }
+        cursor = body_clone.linearNextOrNull(stmt);
+    }
+    try testing.expectEqualStrings("icd", order.items);
 }
 
 test "RC alias chain into a consuming call moves the unit through" {

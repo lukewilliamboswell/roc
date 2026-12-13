@@ -28221,7 +28221,15 @@ generates constraints per statement:
 - `assign_call`: instantiate the callee's `RcSig`. A borrowed param position
   constrains the argument to be live across the call and emits nothing. An
   owned param position consumes the argument occurrence: a move when the
-  occurrence is final, an `incref` otherwise. A borrowed return position
+  occurrence is final, an `incref` otherwise. An occurrence is not final
+  while another position of the same call lends its ownership place (the
+  same value, an alias of it, or a borrow from it at a borrowed position):
+  the callee reads the lent position for the whole call and may end the
+  owned position's unit before that read, so the owned position gets a
+  retained unit and the caller releases its own after the call. This is the
+  direct-call form of the low-level rule below that a borrowed operand's
+  lender stays live independently of the units handed to consuming
+  positions. A borrowed return position
   constrains the result's lifetime to the join of the lifetimes of the
   arguments it may borrow from; an owned return is a fresh owned resource.
 - `assign_call_erased`: the erased-callable ABI is a pinned all-owned
@@ -30579,7 +30587,10 @@ against the borrow typing rules:
   conditions never survive an edge that has proved them true, so independent
   tests do not accumulate stale mode dimensions at later joins
 - every call site satisfies the callee variant's signature, and every pinned
-  signature holds
+  signature holds. A direct call settles its owned positions' units first and
+  then requires every borrowed position's lender live, as a low-level
+  operation does, so moving a value's only unit into one position while
+  another position of the same call lends it is rejected
 
 Frame callables (Frame Callables) are rewritten after certification, so the
 certifier checks the heap placement they replace. A Debug compiler then

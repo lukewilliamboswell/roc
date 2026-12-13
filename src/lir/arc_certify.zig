@@ -6870,6 +6870,14 @@ const Certifier = struct {
                 .borrowed => {},
             }
         }
+        // The callee reads a borrowed position for the whole call, so its
+        // lender must still be live after the owned positions have taken
+        // their units: an owned position may end its unit inside the call.
+        for (0..GuardedList.borrowLen(arg_locals)) |index| {
+            const arg = GuardedList.at(arg_locals, index);
+            if (!self.isRc(arg)) continue;
+            if (callee_sig.paramMode(index) == .borrowed) _ = try self.requireLive(state, arg);
+        }
 
         var target_value: ValueId = no_value;
         if (self.isRc(target)) {
