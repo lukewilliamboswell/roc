@@ -19177,6 +19177,18 @@ const CustomCodecCallAddress = struct {
     shape_ty: Type.TypeId,
 };
 
+/// A dict whose keys Phase A prepared behind `parse_key_start` /
+/// `encode_key_start` because its key is a type variable in the checked
+/// contract, read through a forwarded codec (design.md "Dict Keys Behind A
+/// Forwarded Codec"). Phase B
+/// reads the route from the frozen plan rather than from the key's
+/// specialized type, which can be a type the format renders as a key string.
+const DraftForwardedDictKey = struct {
+    boundary_expr: DraftExprId,
+    kind: CodecKind,
+    dict_node: NodeId,
+};
+
 /// Exact Phase-B address installed from the checker role Phase A selected.
 /// A subject-free role is reusable for every shape and therefore carries no
 /// shape identity. A subject-bearing role carries the full Monotype digest of
@@ -19221,6 +19233,9 @@ const FrozenPreparedCodecCalls = struct {
     calls: []FrozenPreparedCodecCall,
     format_call_ids: FormatCodecCallMap,
     custom_call_ids: std.AutoHashMap(CustomCodecCallAddress, PreparedCodecCallId),
+    /// Dict shapes whose keys are read by their forwarded codec behind the
+    /// format's key-start gate (`DraftForwardedDictKey`).
+    forwarded_dict_keys: std.AutoHashMapUnmanaged(CustomCodecCallAddress, void) = .empty,
 
     fn init(
         allocator: Allocator,
@@ -19298,7 +19313,14 @@ const FrozenPreparedCodecCalls = struct {
         while (buckets.next()) |bucket| bucket.deinit(allocator);
         self.format_call_ids.deinit();
         self.custom_call_ids.deinit();
+        self.forwarded_dict_keys.deinit(allocator);
         allocator.free(self.calls);
+    }
+
+    /// Whether Phase A prepared the keys of `dict_ty` behind the key-start
+    /// gate because the checked contract forwards them.
+    fn dictKeyForwarded(self: *const FrozenPreparedCodecCalls, kind: CodecKind, dict_ty: Type.TypeId) bool {
+        return self.forwarded_dict_keys.contains(.{ .kind = kind, .shape_ty = dict_ty });
     }
 
     fn formatCall(
@@ -20038,6 +20060,7 @@ const BodyDraftStore = struct {
     deferred_stored_codec_restores: std.ArrayList(DraftDeferredStoredCodecRestore),
     deferred_callsite_intrinsics: std.ArrayList(DraftDeferredCallsiteIntrinsic),
     prepared_codec_calls: std.ArrayList(DraftPreparedCodecCall),
+    prepared_forwarded_dict_keys: std.ArrayList(DraftForwardedDictKey),
     prepared_field_defaults: std.ArrayList(DraftPreparedFieldDefault),
     local_proc_contexts: std.ArrayList(LocalProcContext),
     deferred_inspects: std.ArrayList(DraftDeferredInspect),
@@ -20234,6 +20257,7 @@ const BodyDraftStore = struct {
             .deferred_stored_codec_restores = .empty,
             .deferred_callsite_intrinsics = .empty,
             .prepared_codec_calls = .empty,
+            .prepared_forwarded_dict_keys = .empty,
             .prepared_field_defaults = .empty,
             .local_proc_contexts = .empty,
             .deferred_inspects = .empty,
@@ -20477,6 +20501,7 @@ const BodyDraftStore = struct {
         self.deferred_stored_codec_restores.deinit(self.allocator);
         self.deferred_callsite_intrinsics.deinit(self.allocator);
         self.prepared_codec_calls.deinit(self.allocator);
+        self.prepared_forwarded_dict_keys.deinit(self.allocator);
         self.prepared_field_defaults.deinit(self.allocator);
         self.deferred_structural_eqs.deinit(self.allocator);
         self.deferred_const_uses.deinit(self.allocator);
@@ -21346,6 +21371,7 @@ const BodyDraftStore = struct {
         self.deferred_inspects.clearRetainingCapacity();
         self.local_proc_contexts.clearRetainingCapacity();
         self.prepared_codec_calls.clearRetainingCapacity();
+        self.prepared_forwarded_dict_keys.clearRetainingCapacity();
         self.prepared_inspect_methods.clearRetainingCapacity();
         self.structural_eq_method_calls.clearRetainingCapacity();
 
@@ -21396,6 +21422,7 @@ const BodyDraftStore = struct {
             self.deferred_callsite_intrinsics.items.len != 0 or
             self.deferred_inspects.items.len != 0 or
             self.prepared_codec_calls.items.len != 0 or
+            self.prepared_forwarded_dict_keys.items.len != 0 or
             self.prepared_inspect_methods.items.len != 0 or
             self.structural_eq_method_calls.items.len != 0 or
             self.runtime_value_demands.items.len != 0 or
@@ -24616,7 +24643,11 @@ const BodyContext = struct {
         }
         if (self.dictEntryShape(shape_ty)) |dict| {
             var dict_buf: [2]Type.TypeId = undefined;
-            for (self.dictCodecShapes(dict, &dict_buf)) |dict_shape| {
+            const codec_kind: CodecKind = switch (kind) {
+                .parser => .parser,
+                .encoder => .encoder,
+            };
+            for (self.dictCodecShapes(codec_kind, dict, &dict_buf)) |dict_shape| {
                 try pending.append(self.allocator, dict_shape);
             }
             return;
@@ -44298,9 +44329,9 @@ const BodyContext = struct {
     }
 
     /// Push a dict's codec shapes so they pop in order.
-    fn pushDictCodecShapes(self: *BodyContext, pending: *std.ArrayList(CodecShapeStep), dict: DictEntryShape) Allocator.Error!void {
+    fn pushDictCodecShapes(self: *BodyContext, kind: CodecKind, pending: *std.ArrayList(CodecShapeStep), dict: DictEntryShape) Allocator.Error!void {
         var dict_buf: [2]Type.TypeId = undefined;
-        const dict_shapes = self.dictCodecShapes(dict, &dict_buf);
+        const dict_shapes = self.dictCodecShapes(kind, dict, &dict_buf);
         var index = dict_shapes.len;
         while (index > 0) {
             index -= 1;
@@ -44365,7 +44396,7 @@ const BodyContext = struct {
                 continue;
             }
             if (self.dictEntryShape(shape_ty)) |dict| {
-                try self.pushDictCodecShapes(&pending, dict);
+                try self.pushDictCodecShapes(kind, &pending, dict);
                 continue;
             }
             switch (shapeContent(self.typeStore(), shape_ty)) {
@@ -44562,7 +44593,7 @@ const BodyContext = struct {
                 continue;
             }
             if (self.dictEntryShape(shape_ty)) |dict| {
-                try self.pushDictCodecShapes(&pending, dict);
+                try self.pushDictCodecShapes(.parser, &pending, dict);
                 continue;
             }
 
@@ -46713,7 +46744,7 @@ const BodyContext = struct {
         const key_parse_ok_ty = try self.parseResultOkType(key_ty, state_ty);
         const key_parse_ret_ty = try self.tryTypeLike(ret_ty, key_parse_ok_ty, ret_info.err_ty);
         const key_parse = try self.lowerParseDictKey(
-            key_ty,
+            .{ .dict_ty = dict_ty, .key_ty = key_ty, .value_ty = value_ty },
             encoding_expr,
             encoding_ty,
             try self.localExpr(entry_state_local, state_ty),
@@ -46829,7 +46860,7 @@ const BodyContext = struct {
 
     fn lowerParseDictKey(
         self: *BodyContext,
-        key_ty: Type.TypeId,
+        dict: DictEntryShape,
         encoding_expr: DraftExprId,
         encoding_ty: Type.TypeId,
         state_expr: DraftExprId,
@@ -46837,16 +46868,19 @@ const BodyContext = struct {
         ret_ty: Type.TypeId,
         precomputed_plan: ?*const ParserPrecomputedPlan,
     ) Allocator.Error!DraftExprId {
-        if (self.scalarCodecMethodName(key_ty, "parse_key_")) |method_name| {
-            return try self.lowerParseFormatMethod(
-                method_name,
-                &.{ encoding_expr, state_expr },
-                &.{ encoding_ty, state_ty },
-                key_ty,
-                ret_ty,
-            );
-        }
-        if (self.dictKeyUnitTags(key_ty)) |tags_span| {
+        const key_ty = dict.key_ty;
+        if (self.dictKeyIsStringRendered(.parser, dict)) {
+            if (self.scalarCodecMethodName(key_ty, "parse_key_")) |method_name| {
+                return try self.lowerParseFormatMethod(
+                    method_name,
+                    &.{ encoding_expr, state_expr },
+                    &.{ encoding_ty, state_ty },
+                    key_ty,
+                    ret_ty,
+                );
+            }
+            const tags_span = self.dictKeyUnitTags(key_ty) orelse
+                Common.invariant("string-rendered dict key was neither a scalar nor a unit tag union");
             return try self.lowerParseUnitTagDictKey(tags_span, key_ty, encoding_expr, encoding_ty, state_expr, state_ty, ret_ty);
         }
 
@@ -55927,6 +55961,7 @@ const BodyContext = struct {
     }
 
     const DictEntryShape = struct {
+        dict_ty: Type.TypeId,
         key_ty: Type.TypeId,
         value_ty: Type.TypeId,
     };
@@ -55939,7 +55974,7 @@ const BodyContext = struct {
         };
         const args = self.typeStore().span(named.args);
         if (args.len != 2) Common.invariant("builtin Dict type had an unexpected arity");
-        return .{ .key_ty = GuardedList.at(args, 0), .value_ty = GuardedList.at(args, 1) };
+        return .{ .dict_ty = ty, .key_ty = GuardedList.at(args, 0), .value_ty = GuardedList.at(args, 1) };
     }
 
     fn listType(self: *BodyContext, elem_ty: Type.TypeId) Allocator.Error!Type.TypeId {
@@ -56110,18 +56145,24 @@ const BodyContext = struct {
     /// its key when the key needs its own codec rather than the key-string
     /// methods. Every walk over a dict's codec-reachable shapes goes through
     /// here so the rule lives in one place.
-    fn dictCodecShapes(self: *BodyContext, dict: DictEntryShape, buf: *[2]Type.TypeId) []const Type.TypeId {
+    fn dictCodecShapes(self: *BodyContext, kind: CodecKind, dict: DictEntryShape, buf: *[2]Type.TypeId) []const Type.TypeId {
         buf[0] = dict.value_ty;
-        if (self.dictKeyIsStringRendered(dict.key_ty)) return buf[0..1];
+        if (self.dictKeyIsStringRendered(kind, dict)) return buf[0..1];
         buf[1] = dict.key_ty;
         return buf[0..2];
     }
 
-    /// Whether a dict key renders as a key string, which is what the
-    /// `parse_key_*`/`encode_key_*` methods read and write. Any other key is
-    /// read by its own codec behind `parse_key_start`/`encode_key_start`.
-    fn dictKeyIsStringRendered(self: *BodyContext, ty: Type.TypeId) bool {
-        return self.scalarCodecMethodName(ty, "parse_key_") != null or self.dictKeyUnitTags(ty) != null;
+    /// Whether a sealed codec reads and writes the keys of `dict` as key
+    /// strings, through the `parse_key_*`/`encode_key_*` methods. Any other
+    /// key is read by its own codec behind `parse_key_start`/`encode_key_start`.
+    /// A key the checked contract forwards takes that route whatever type the
+    /// specialization gave it; Phase A recorded those dicts in the frozen plan
+    /// (`DraftForwardedDictKey`).
+    fn dictKeyIsStringRendered(self: *BodyContext, kind: CodecKind, dict: DictEntryShape) bool {
+        const prepared_calls = self.frozen_codec_calls orelse
+            Common.invariant("sealed dict-key route query had no prepared call plan");
+        if (prepared_calls.dictKeyForwarded(kind, dict.dict_ty)) return false;
+        return self.scalarCodecMethodName(dict.key_ty, "parse_key_") != null or self.dictKeyUnitTags(dict.key_ty) != null;
     }
 
     fn dictKeyUnitTags(self: *BodyContext, ty: Type.TypeId) ?Type.Span {
@@ -60254,7 +60295,7 @@ const BodyContext = struct {
             if (self.setPayloadType(shape_ty)) |elem_ty| {
                 if (!try self.codecFieldTypeIsSupported(.parser, elem_ty, false)) Common.invariant("structural parser set element type was not supported");
             } else if (self.dictEntryShape(shape_ty)) |dict| {
-                if (!self.dictKeyIsStringRendered(dict.key_ty) and !try self.codecFieldTypeIsSupported(.parser, dict.key_ty, false)) {
+                if (!self.dictKeyIsStringRendered(.parser, dict) and !try self.codecFieldTypeIsSupported(.parser, dict.key_ty, false)) {
                     Common.invariant("structural parser dict key type was not supported");
                 }
                 if (!try self.codecFieldTypeIsSupported(.parser, dict.value_ty, false)) Common.invariant("structural parser dict value type was not supported");
@@ -60552,11 +60593,14 @@ const BodyContext = struct {
             u64_ty: Type.TypeId = undefined,
         },
         /// One pass of a list or dict element loop.
-        loop_body: struct { inputs: EncodeInputs, kind: enum { list, dict }, elem_ty: Type.TypeId, key_ty: Type.TypeId, entry_ty: Type.TypeId, value_expr: DraftExprId, loop: EncodeLoop, done_cond: DraftExprId = undefined, finish_body: DraftExprId = undefined },
+        /// `key_ty` and `key_string` (`dictKeyIsStringRendered`) describe a
+        /// dict's keys and are undefined for a list.
+        loop_body: struct { inputs: EncodeInputs, kind: enum { list, dict }, elem_ty: Type.TypeId, key_ty: Type.TypeId, key_string: bool, entry_ty: Type.TypeId, value_expr: DraftExprId, loop: EncodeLoop, done_cond: DraftExprId = undefined, finish_body: DraftExprId = undefined },
         list_element: struct { inputs: EncodeInputs, elem_ty: Type.TypeId, value_expr: DraftExprId, loop: EncodeLoop, element_expr: DraftExprId = undefined, element_local: DraftLocalId = undefined, index_expr: DraftExprId = undefined },
         dict_entry: struct {
             inputs: EncodeInputs,
             key_ty: Type.TypeId,
+            key_string: bool,
             value_ty: Type.TypeId,
             entry_ty: Type.TypeId,
             entries_expr: DraftExprId,
@@ -60565,8 +60609,8 @@ const BodyContext = struct {
             item_value_expr: DraftExprId = undefined,
             key_writer: DraftExprId = undefined,
         },
-        key_thunk: struct { inputs: EncodeInputs, key_ty: Type.TypeId, key_expr: DraftExprId, state_ty: Type.TypeId, ret_ty: Type.TypeId, state_local: DraftLocalId = undefined, thunk_ty: Type.TypeId = undefined },
-        key_to_state: struct { inputs: EncodeInputs, value: EncodeValue, start_expr: DraftExprId = undefined, opened_local: DraftLocalId = undefined },
+        key_thunk: struct { inputs: EncodeInputs, key_ty: Type.TypeId, key_string: bool, key_expr: DraftExprId, state_ty: Type.TypeId, ret_ty: Type.TypeId, state_local: DraftLocalId = undefined, thunk_ty: Type.TypeId = undefined },
+        key_to_state: struct { inputs: EncodeInputs, value: EncodeValue, key_string: bool, start_expr: DraftExprId = undefined, opened_local: DraftLocalId = undefined },
         null_try: struct { inputs: EncodeInputs, value: EncodeValue, info: TryNullInfo, ok_pat: DraftPatId = undefined, try_info: TryInfo = undefined },
         record: struct {
             inputs: EncodeInputs,
@@ -60921,6 +60965,7 @@ const BodyContext = struct {
                         .kind = .list,
                         .elem_ty = task.elem_ty,
                         .key_ty = undefined,
+                        .key_string = undefined,
                         .entry_ty = undefined,
                         .value_expr = try self.encodeListRead(task.value.value_expr, task.list_local, list_ty),
                         .loop = task.loop,
@@ -60968,6 +61013,7 @@ const BodyContext = struct {
                         .dict => .{ .child = .{ .dict_entry = .{
                             .inputs = task.inputs,
                             .key_ty = task.key_ty,
+                            .key_string = task.key_string,
                             .value_ty = task.elem_ty,
                             .entry_ty = task.entry_ty,
                             .entries_expr = task.value_expr,
@@ -61027,6 +61073,7 @@ const BodyContext = struct {
                         return .{ .child = .{ .key_thunk = .{
                             .inputs = task.inputs,
                             .key_ty = task.key_ty,
+                            .key_string = task.key_string,
                             .key_expr = key_expr,
                             .state_ty = method.state_ty,
                             .ret_ty = method.result_ty,
@@ -61068,7 +61115,7 @@ const BodyContext = struct {
                 if (stage == 0) {
                     task.thunk_ty = try self.functionType(&.{task.state_ty}, task.ret_ty);
                     task.state_local = try self.addLocal(self.builder.symbols.fresh(), task.state_ty);
-                    return .{ .child = .{ .key_to_state = .{ .inputs = task.inputs, .value = .{
+                    return .{ .child = .{ .key_to_state = .{ .inputs = task.inputs, .key_string = task.key_string, .value = .{
                         .shape_ty = task.key_ty,
                         .value_expr = task.key_expr,
                         .state_expr = try self.localExpr(task.state_local, task.state_ty),
@@ -61085,16 +61132,18 @@ const BodyContext = struct {
             .key_to_state => |*task| {
                 const value = task.value;
                 if (stage == 0) {
-                    if (self.scalarCodecMethodName(value.shape_ty, "encode_key_")) |method_name| {
-                        return encodeExpr(try self.lowerEncodeFormatMethod(
-                            method_name,
-                            &.{ task.inputs.encoding_expr, value.value_expr, value.state_expr },
-                            &.{ task.inputs.encoding_ty, value.shape_ty, value.state_ty },
-                            value.shape_ty,
-                            value.ret_ty,
-                        ));
-                    }
-                    if (self.dictKeyUnitTags(value.shape_ty)) |tags_span| {
+                    if (task.key_string) {
+                        if (self.scalarCodecMethodName(value.shape_ty, "encode_key_")) |method_name| {
+                            return encodeExpr(try self.lowerEncodeFormatMethod(
+                                method_name,
+                                &.{ task.inputs.encoding_expr, value.value_expr, value.state_expr },
+                                &.{ task.inputs.encoding_ty, value.shape_ty, value.state_ty },
+                                value.shape_ty,
+                                value.ret_ty,
+                            ));
+                        }
+                        const tags_span = self.dictKeyUnitTags(value.shape_ty) orelse
+                            Common.invariant("string-rendered dict key was neither a scalar nor a unit tag union");
                         const str_ty = try self.primitiveType(.str);
                         const key_string = try self.lowerEncodeUnitTagDictKeyToString(tags_span, value.shape_ty, value.value_expr, str_ty);
                         return encodeExpr(try self.lowerEncodeFormatMethod(
@@ -61495,6 +61544,7 @@ const BodyContext = struct {
                 .kind = .dict,
                 .elem_ty = task.item_ty,
                 .key_ty = task.key_ty,
+                .key_string = self.dictKeyIsStringRendered(.encoder, .{ .dict_ty = dict_ty, .key_ty = task.key_ty, .value_ty = task.item_ty }),
                 .entry_ty = entry_ty,
                 .value_expr = entries_expr,
                 .loop = task.loop,
@@ -62659,7 +62709,7 @@ const BodyContext = struct {
         }
         if (self.dictEntryShape(ty)) |dict| {
             try pending.append(self.allocator, .{ .check = .{ .ty = dict.value_ty } });
-            if (!self.dictKeyIsStringRendered(dict.key_ty)) try pending.append(self.allocator, .{ .check = .{ .ty = dict.key_ty } });
+            if (!self.dictKeyIsStringRendered(kind, dict)) try pending.append(self.allocator, .{ .check = .{ .ty = dict.key_ty } });
             return true;
         }
         switch (shapeContent(self.typeStore(), ty)) {
@@ -62893,12 +62943,21 @@ const BodyContext = struct {
                 .callee = prepared.callee,
             });
         }
-        return try FrozenPreparedCodecCalls.init(
+        var frozen = try FrozenPreparedCodecCalls.init(
             self.allocator,
             self.typeStore(),
             self.nameStore(),
             try out.toOwnedSlice(self.allocator),
         );
+        errdefer frozen.deinit(self.allocator);
+        for (self.draft.prepared_forwarded_dict_keys.items) |forwarded| {
+            if (forwarded.boundary_expr != boundary_expr) continue;
+            try frozen.forwarded_dict_keys.put(self.allocator, .{
+                .kind = forwarded.kind,
+                .shape_ty = try sealer.sealNode(forwarded.dict_node),
+            }, {});
+        }
+        return frozen;
     }
 
     fn sealedPreparedFieldDefaultsForBoundary(
@@ -64783,15 +64842,31 @@ const BodyContext = struct {
     /// a key string and an unmatched name becomes the driver's `invalid_value`;
     /// any other key is read by its own codec behind `parse_key_start` /
     /// `encode_key_start`.
+    ///
+    /// The checker chose the route from the key's checked type. A key that is
+    /// a type variable of the definition the contract was derived in is read
+    /// through the forwarded codec the checker authored for it, behind the
+    /// key-start gate, whatever type the specialization gives the variable
+    /// (design.md "Dict Keys Behind A Forwarded Codec"). The specialized key
+    /// can be a type the format renders as a key string, so such a key takes
+    /// its route from the dict's checked type rather than from its shape, and
+    /// the frozen plan records the route for Phase B.
     fn prepareDictKeyCodecCalls(
         self: *BodyContext,
         boundary_expr: DraftExprId,
         kind: CodecKind,
+        dict_node: NodeId,
         key_node: NodeId,
         boundary_callable_node: NodeId,
         seen: *collections.DenseMap(NodeId, void),
     ) Allocator.Error!bool {
-        switch (kind) {
+        if (try self.checkedDictKeyIsVariable(kind, dict_node)) {
+            try self.draft.prepared_forwarded_dict_keys.append(self.allocator, .{
+                .boundary_expr = boundary_expr,
+                .kind = kind,
+                .dict_node = dict_node,
+            });
+        } else switch (kind) {
             .parser => {
                 if ((try self.graphScalarCodecMethodName(key_node, "parse_key_"))) |method_name| {
                     return try self.prepareParseObjectKeyCodecCall(boundary_expr, key_node, boundary_callable_node, method_name);
@@ -64802,16 +64877,6 @@ const BodyContext = struct {
                     added = try self.prepareParserInvalidValueCodecCall(boundary_expr, key_node, boundary_callable_node) or added;
                     return added;
                 }
-                var added = try self.prepareParseFormatControlCodecCall(
-                    boundary_expr,
-                    key_node,
-                    key_node,
-                    boundary_callable_node,
-                    "parse_key_start",
-                    true,
-                );
-                added = try self.prepareCustomCodecCallsAtNode(boundary_expr, kind, key_node, boundary_callable_node, seen) or added;
-                return added;
             },
             .encoder => {
                 if ((try self.graphScalarCodecMethodName(key_node, "encode_key_"))) |method_name| {
@@ -64821,11 +64886,53 @@ const BodyContext = struct {
                     const str_node = try self.graph.newNode(.{ .primitive = .str });
                     return try self.prepareEncodeObjectKeyCodecCall(boundary_expr, str_node, boundary_callable_node, "encode_key_str");
                 }
-                var added = try self.prepareEncodeKeyStartCodecCall(boundary_expr, key_node, boundary_callable_node);
-                added = try self.prepareCustomCodecCallsAtNode(boundary_expr, kind, key_node, boundary_callable_node, seen) or added;
-                return added;
             },
         }
+        var added = switch (kind) {
+            .parser => try self.prepareParseFormatControlCodecCall(
+                boundary_expr,
+                key_node,
+                key_node,
+                boundary_callable_node,
+                "parse_key_start",
+                true,
+            ),
+            .encoder => try self.prepareEncodeKeyStartCodecCall(boundary_expr, key_node, boundary_callable_node),
+        };
+        added = try self.prepareCustomCodecCallsAtNode(boundary_expr, kind, key_node, boundary_callable_node, seen) or added;
+        return added;
+    }
+
+    /// Whether the dict `dict_node` has a type variable for its key in the
+    /// active contract's checked types. The dict's own construction or
+    /// iteration role (`with_capacity` when parsing, `to_list` when encoding)
+    /// names the dict occurrence the checker walked, so its checked subject
+    /// is the type the checker chose the key's route from; the class of the
+    /// key's specialized node cannot tell such a key from a concrete key of
+    /// the type the variable takes.
+    fn checkedDictKeyIsVariable(self: *BodyContext, kind: CodecKind, dict_node: NodeId) Allocator.Error!bool {
+        const method_name = switch (kind) {
+            .parser => "with_capacity",
+            .encoder => "to_list",
+        };
+        const call = (try self.generatedCodecCall(method_name, dict_node)) orelse
+            Common.invariant("checked generated codec contract had no role for a dict it walked");
+        var dict_ty = call.checked.subject_ty.get() orelse
+            Common.invariant("checked generated codec dict role had no subject");
+        const key_ty = while (true) switch (checkedPayload(call.view, dict_ty)) {
+            .alias => |alias| dict_ty = alias.backing,
+            .nominal => |nominal| {
+                if (nominal.builtin == null or nominal.builtin.? != .dict or nominal.args.len != 2) Common.invariant("checked generated codec dict role subject was not a Dict");
+                break nominal.args[0];
+            },
+            .pending, .err, .flex, .rigid, .record, .tuple, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => Common.invariant("checked generated codec dict role subject was not a Dict"),
+        };
+        var current = key_ty;
+        while (true) switch (checkedPayload(call.view, current)) {
+            .alias => |alias| current = alias.backing,
+            .flex, .rigid => return true,
+            .pending, .err, .record, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union, .field_kind => return false,
+        };
     }
 
     fn prepareEncodeKeyStartCodecCall(
@@ -65331,6 +65438,7 @@ const BodyContext = struct {
                     added = try self.prepareDictKeyCodecCalls(
                         boundary_expr,
                         kind,
+                        shape_node,
                         named.args[0],
                         boundary_callable_node,
                         seen,

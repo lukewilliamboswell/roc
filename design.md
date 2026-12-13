@@ -10681,6 +10681,36 @@ worker's recipe, whose captures include the forwarded dictionaries the
 constructor captured, and `.lss` stores the generated runtime with the evidence
 of the procedure that built it, which Monotype restores it against.
 
+#### Dict Keys Behind A Forwarded Codec
+
+The checker picks a dict key's route from the key's checked type: a key the
+format renders as a key string (a `Str`, a `Bool`, a number, or a closed
+union of payload-free tags) goes through `parse_key_*`/`encode_key_*`, and any
+other key is read by its own codec behind `parse_key_start`/`encode_key_start`.
+A key that is a type variable of the definition the codec is derived in has
+no checked type to render, so the checker validates the key-start gate against
+the format and reads the key through the variable's forwarded call. A format
+without the gate, as JSON's key position has none, rejects such a dict in the
+definition.
+
+That route is part of the checked contract, so every specialization keeps
+it, whatever type it gives the variable. A specialization can make the key a
+`Str`, which the format would render as a key string if the key were written
+`Str` in the source. Monotype therefore never derives a forwarded key's route
+from its specialized shape. Phase A reads it from the checked type of the
+dict's own role in the contract (`with_capacity` when parsing, `to_list` when
+encoding), the occurrence the checker chose the route from: a key that is a
+type variable there takes the key-start gate and the forwarded codec. The
+key's class cannot decide it, since a concrete key of the type the variable
+takes shares that class. Phase A records the dict's shape in the boundary's
+frozen plan, and Phase B reads a dict shape's route from that record before it
+consults the key's type, in emission and in every walk over a dict's
+codec-reachable shapes (`dictKeyIsStringRendered`). The record names the dict,
+not the key, so a concrete `Str`-keyed dict around a forwarded key that is
+also a `Str` keeps its key-string route.
+
+Pinned by `test/cli/CodecForwardedDictKey.roc` under both strategies.
+
 A `ParseTagUnionSpec` describes exactly one union. A payload that is itself a
 tag union is parsed with that union's own spec, never with the enclosing
 union's. Inside a payload parser the record field names come from the

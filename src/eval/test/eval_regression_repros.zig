@@ -15,7 +15,8 @@ pub const tests = regression_cases ++
     underEachStrategy(imported_top_level_nominal_record_destructure_read_from_method) ++
     underEachStrategy(field_name_used_as_function_value) ++
     underEachStrategy(field_names_intrinsics_used_as_function_values) ++
-    underEachStrategy(parse_tag_union_spec_parse_used_as_function_value);
+    underEachStrategy(parse_tag_union_spec_parse_used_as_function_value) ++
+    underEachStrategy(forwarded_dict_key_keeps_key_start_route);
 
 /// `case` lowered with specialization, then without (`--specialize=no`).
 /// The wasm evaluator runs a module without the Boxy runtime object that a
@@ -283,6 +284,64 @@ const parse_tag_union_spec_parse_used_as_function_value: TestCase = .{
     \\main = parse("One")
     ,
     .expected = .{ .inspect_str = "Ok(One({ foo: \"payload\" }))" },
+};
+
+// A dict key that is a type variable of the definition deriving the codec is
+// written by its forwarded codec behind `encode_key_start` at every
+// specialization, even one that makes it a `Str` or a `U8`, which the format
+// would otherwise write with `encode_key_str` or `encode_key_u8` (design.md
+// "Dict Keys Behind A Forwarded Codec"). Each method adds a distinct amount,
+// so the sums name the route every key took.
+const forwarded_dict_key_keeps_key_start_route: TestCase = .{
+    .name = "a forwarded dict key keeps its key-start route at a specialization that makes it a key string",
+    .source_kind = .module,
+    .source =
+    \\Format := [Default].{
+    \\    encode_u8 : U8, U64 -> Try(U64, [])
+    \\    encode_u8 = |value, state| Ok(state + value.to_u64())
+    \\
+    \\    encode_str : Str, U64 -> Try(U64, [])
+    \\    encode_str = |value, state| Ok(state + value.count_utf8_bytes())
+    \\
+    \\    encode_dict : U64, U64, (U64, (U64, (U64 -> Try(U64, [])), (U64 -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])) -> Try(U64, [])
+    \\    encode_dict = |state, _count, write| write(state, |items, write_key, write_value| write_value(write_key(items)?))
+    \\
+    \\    encode_key_start : Format, U64 -> Try(U64, [])
+    \\    encode_key_start = |_, state| Ok(state + 100)
+    \\
+    \\    encode_key_str : Format, Str, U64 -> Try(U64, [])
+    \\    encode_key_str = |_, text, state| Ok(state + 1000 + text.count_utf8_bytes())
+    \\
+    \\    encode_key_u8 : Format, U8, U64 -> Try(U64, [])
+    \\    encode_key_u8 = |_, number, state| Ok(state + 1000 + number.to_u64())
+    \\}
+    \\
+    \\run : a -> U64
+    \\    where [a.encoder_for : Format -> (a, U64 -> Try(U64, []))]
+    \\run = |value| {
+    \\    Shape : a
+    \\    match Shape.encoder_for(Format.Default)(value, 0) {
+    \\        Ok(total) => total
+    \\        Err(_) => 0
+    \\    }
+    \\}
+    \\
+    \\keyed : Dict(k, U8) -> U64
+    \\    where [k.encoder_for : Format -> (k, U64 -> Try(U64, []))]
+    \\keyed = |dict| run(dict)
+    \\
+    \\nested : Dict(Str, Dict(k, U8)) -> U64
+    \\    where [k.encoder_for : Format -> (k, U64 -> Try(U64, []))]
+    \\nested = |dict| run(dict)
+    \\
+    \\main = (
+    \\    keyed(Dict.single("ab", 3)),
+    \\    keyed(Dict.single(7.U8, 3)),
+    \\    nested(Dict.single("x", Dict.single("ab", 3))),
+    \\    run(Dict.single("ab", 3.U8)),
+    \\)
+    ,
+    .expected = .{ .inspect_str = "(105, 110, 1106, 1005)" },
 };
 
 // A top-level nominal record destructure in an imported type module must
