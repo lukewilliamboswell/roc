@@ -5920,8 +5920,6 @@ pub const InstGraph = struct {
         Common.invariant("instantiation " ++ noun ++ " requested an absent field");
     }
 
-    /// Read every field cell from a record-shaped live node without creating
-    /// a temporary Monotype view.
     /// The fields of the record a codec representation's shape argument
     /// denotes, read through named backings (design.md "Codec
     /// Representations"): present exactly when the shape is a record whose row
@@ -5949,6 +5947,8 @@ pub const InstGraph = struct {
         }
     }
 
+    /// Read every field cell from a record-shaped live node without creating
+    /// a temporary Monotype view.
     pub fn recordNodes(self: *InstGraph, raw_record: NodeId) Allocator.Error!RecordNodes {
         const structural = try self.shapeRoot(raw_record, "record", .inspectable);
         const structural_content = (try self.content(structural));
