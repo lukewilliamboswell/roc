@@ -1267,22 +1267,12 @@ ambiguity_verdicts: std.ArrayListUnmanaged(AmbiguityVerdict) = .empty,
 /// these are not diagnostics: they schedule exact default-owner callable
 /// validation while checking still owns the solved graph.
 default_materializations: std.ArrayListUnmanaged(DefaultMaterialization) = .empty,
-/// Cursor into `checked_lambdas` marking the currently-processing def's first
-/// lambda, so a generalization event's pinning frontier reaches only this
-/// def's lambda parameters.
-checked_lambdas_def_start: usize = 0,
-/// The innermost lambda whose body is being checked, or none outside every
-/// lambda body. A lambda sets it while its body is checked and restores it
-/// after; a module-level definition checked as a forward dependency starts
-/// outside every lambda.
-open_lambda: collections.OptionalId(CheckedLambdaIdx) = .none,
-/// The lambda whose body lexically holds each checked expression (indexed by
-/// the expression's node), written as the expression's frame begins. An
-/// expression no lambda body holds has none. The ambiguity judgment reads the
-/// lambdas enclosing an obligation's site here.
-expr_lambda_scopes: std.ArrayListUnmanaged(collections.OptionalId(CheckedLambdaIdx)),
+/// Cursor into `checked_lambda_params` marking the currently-processing
+/// top-level def's first lambda, so a generalization event's pinnable set
+/// includes exactly this def's lambda parameters.
+checked_lambda_params_def_start: usize = 0,
 /// Cursor into `open_literal_vars` marking the currently-processing top-level
-/// def's first open literal, mirroring `checked_lambdas_def_start`.
+/// def's first open literal, mirroring `checked_lambda_params_def_start`.
 open_literal_vars_def_start: usize = 0,
 /// The expression currently being checked (`checkExpr` sets this on entry and
 /// restores it on exit). When `instantiateVarHelp` records an ambiguity
@@ -1735,10 +1725,9 @@ rejected_tuple_accesses: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 /// and rebuilt per event.
 pinnable_vars: collections.EpochBitSet(Var, .unlisted),
 /// Scratch for the ambiguity judgment: vars reachable from the parameters of
-/// every lambda the judged definition checked (rebuilt per judgment event).
-/// They pin an obligation that dispatches on a value of the receiver's type,
-/// wherever its site is; an obligation that can run with no such value
-/// consults only the lambdas enclosing its site (`siteLambdaParamsCanPin`).
+/// the lambdas the judged definition checked (rebuilt per judgment event).
+/// They pin only a dispatch on a value of the receiver's type, never an
+/// instantiated `where` contract (`judgeAmbiguityCandidate`).
 lambda_param_pinnable: collections.EpochBitSet(Var, .unlisted),
 /// Scratch for the ambiguity verdict apply: dispatcher vars already reported,
 /// shared by the instantiation and creation applies to avoid double-reporting.
@@ -1803,12 +1792,11 @@ alt_pattern_current: std.AutoHashMap(u32, CIR.Pattern.Idx),
 // Scrutinee analysis scratch (front-loaded; cleared at each use).
 collected_constructed_tags: std.ArrayList(Ident.Idx) = .empty,
 tested_payload_vars: std.ArrayList(Var) = .empty,
-/// Every checked `e_lambda` / `e_hosted_lambda`, in check order, with the
-/// lambda whose body holds it (`CheckedLambdaIdx`). An enclosing lambda is
-/// always recorded before the lambdas its body holds. The pinning frontier and
-/// parameter exhaustiveness consume this instead of re-walking the NodeStore.
+/// Param-pattern spans of every checked `e_lambda` / `e_hosted_lambda`; the
+/// pinnable collection consumes this instead of re-walking the NodeStore.
 /// Union-find roots resolve at consumption time (eager roots would go stale).
-checked_lambdas: std.ArrayListUnmanaged(CheckedLambda) = .empty,
+/// Duplicates are harmless—the consumer inserts into a set.
+checked_lambda_params: std.ArrayListUnmanaged(CIR.Pattern.Span) = .empty,
 /// Each match's closing of an inferred tag row, indexed by the
 /// `types_mod.TagTailClosing` the type store keeps for the tail class it
 /// closed and for every copy of it. Only a type mismatch's report reads it.
@@ -2179,9 +2167,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .ambiguity_candidates_residual_checked = .keyed,
     .ambiguity_verdicts = .settled,
     .default_materializations = .settled,
-    .checked_lambdas_def_start = .lexical,
-    .open_lambda = .lexical,
-    .expr_lambda_scopes = .keyed,
+    .checked_lambda_params_def_start = .lexical,
     .open_literal_vars_def_start = .lexical,
     .instantiation_source_expr = .lexical,
     .instantiation_is_immediate_callee = .lexical,
@@ -2362,7 +2348,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .alt_pattern_current = .scratch,
     .collected_constructed_tags = .scratch,
     .tested_payload_vars = .scratch,
-    .checked_lambdas = .keyed,
+    .checked_lambda_params = .keyed,
     .tag_tail_closings = .keyed,
     .match_tag_patterns = .settled,
     .useless_match_parts = .keyed,
@@ -2743,15 +2729,6 @@ comptime {
 
 /// An optional `BoundaryDefinition` at its own size.
 const OptionalBoundaryDefinition = collections.OptionalStruct(BoundaryDefinition, "expr");
-
-/// The position of a lambda in `checked_lambdas`.
-const CheckedLambdaIdx = enum(u32) { _ };
-
-/// A checked lambda's parameter patterns and the lambda whose body holds it.
-const CheckedLambda = struct {
-    args: CIR.Pattern.Span,
-    enclosing: collections.OptionalId(CheckedLambdaIdx),
-};
 
 /// One dispatch-constrained receiver var awaiting the local ambiguity
 /// judgment (see `ambiguity_candidates`).
@@ -5154,7 +5131,6 @@ fn initAssumePrepared(
         .binding_scheme_nodes = binding_scheme_nodes,
         .synthetic_binding_schemes = synthetic_binding_schemes,
         .call_operand_type_error_exprs = try initNodeSlots(bool, gpa, node_count, false),
-        .expr_lambda_scopes = try initNodeSlots(collections.OptionalId(CheckedLambdaIdx), gpa, node_count, .none),
         .retired_operand_sequences = collections.DenseMap(CIR.Expr.Idx, RetiredOperandSequence).init(gpa),
         .binder_source_exprs = collections.DenseMap(CIR.Pattern.Idx, CIR.Expr.Idx).init(gpa),
         .has_can_diagnostics = if (cir.store.scratch) |scratch| scratch.diagnostics.top() > 0 else false,
@@ -19105,12 +19081,12 @@ fn markRetiredPatternBindersErroneous(self: *Self, pattern_idx: CIR.Pattern.Idx)
 ///   generalized literal stays open and resolves per instantiation, which is
 ///   exactly why its chain is pinnable.
 ///
-/// Lambda parameters are in neither set. Everything reachable from the given
-/// lambdas' parameters goes to `lambda_param_pinnable`: a dispatch on a value
-/// of the receiver's type needs that value, which exists only once a call to
-/// the lambda supplies one, so such a parameter can still pin it. An
-/// obligation that can run with no value of the receiver's type consults only
-/// the lambdas enclosing its own site (`siteLambdaParamsCanPin`).
+/// Everything reachable from the given lambda parameter spans (recorded as
+/// each lambda was checked—explicit upstream data) goes to the separate
+/// `lambda_param_pinnable`. A dispatch on a value of the receiver's type
+/// hidden inside a function value runs only once a call supplies that value,
+/// so those parameters can still pin it; an instantiated `where` contract can
+/// run on the type alone, so they never pin it (`judgeAmbiguityCandidate`).
 ///
 /// At a generalization event the inputs are the generalizing definition's own
 /// scheme root, open literals, and lambdas (`*_def_start` cursors); at the
@@ -19157,7 +19133,7 @@ fn addSchemeRequirementRelationsToReachableSet(
 fn finishAmbiguityPinnableSets(
     self: *Self,
     open_literal_vars: []const Var,
-    lambdas: []const CheckedLambda,
+    lambda_param_spans: []const CIR.Pattern.Span,
 ) std.mem.Allocator.Error!void {
     self.pinnable_vars.clearRetainingCapacity();
     var external_iter = self.external_pinnable.keyIterator();
@@ -19173,8 +19149,8 @@ fn finishAmbiguityPinnableSets(
     }
 
     self.lambda_param_pinnable.clearRetainingCapacity();
-    for (lambdas) |lambda| {
-        for (self.cir.store.slicePatterns(lambda.args)) |pattern_idx| {
+    for (lambda_param_spans) |arg_span| {
+        for (self.cir.store.slicePatterns(arg_span)) |pattern_idx| {
             try self.collectReachableVars(ModuleEnv.varFrom(pattern_idx), &self.lambda_param_pinnable);
         }
     }
@@ -20423,9 +20399,9 @@ const AmbiguitySelection = struct {
 ///   constraint's body actually requires the method or an in-module dispatch
 ///   uses it. The caller-pinnability test in `judgeAmbiguityCandidate` then
 ///   distinguishes a valid polymorphic obligation (the receiver reaches the
-///   exported scheme interface or a generalized instantiated function's
-///   arguments) from a body-local dead end. This applies equally to direct
-///   discards and values discarded through local aliases.
+///   exported scheme interface, or is an argument type of a generalized
+///   instantiated function) from a body-local dead end. This applies equally
+///   to direct discards and values discarded through local aliases.
 /// - A receiver carrying a literal-conversion constraint is never reported as
 ///   ambiguous: defaulting owns it. The selection still identifies a
 ///   body-required non-literal contract, when present, because the shared
@@ -20545,27 +20521,24 @@ fn selectAmbiguityConstraint(
 /// Variables exported through the enclosing scheme's arguments or result still
 /// count, but lambda parameters local to the already-instantiated call do not
 /// (issue 9657: a receiver pinned to a type that lacks the method). Everything
-/// else uses the broader set: its dispatch lives in another body (the
-/// body-forced hole, issue 9644) or is a direct dispatch on a value a future
-/// call can still pin. The broader set also admits lambda parameters. A
-/// dispatch on a value of the receiver's type (a method call, an operator, or
-/// a structural component of one, or such a dispatch a use copied) needs that
-/// value, which exists only once a call to the lambda supplies one, so any of
-/// the definition's lambda parameters can pin it (`lambda_param_pinnable`). An
-/// instantiated `where`-clause contract its scheme's body requires can run
-/// with no value of the receiver's type (`Json.parse` dispatches `parser_for`
-/// on the type alone), so only a parameter of a lambda whose body holds the
-/// use pins it, at any nesting depth (`siteLambdaParamsCanPin`): the use then
-/// runs only when that lambda is called. A use outside the lambda runs whether
-/// or not the lambda is ever called. `lambda_floor` is the first
-/// `checked_lambdas` entry the event's definition owns.
+/// else uses the broader set: the scheme interface, open literals and the
+/// requirement relations.
+///
+/// Lambda parameters (`lambda_param_pinnable`) pin only a dispatch on a value
+/// of the receiver's type: that value exists only once a caller supplies one.
+/// They never pin an instantiated `where` contract the scheme's body requires
+/// (the body-forced hole, issue 9644). That body can dispatch on the type
+/// alone (`Json.parse` calls `Shape.parser_for`, `Iter.sum` calls
+/// `item.default`), and a lambda's caller can supply a value of the
+/// parameter's type that leaves the receiver open (`run = |f| f([])` calling
+/// `|l| Json.to_str(l)`), so the contract would run with no owner. Generalized
+/// rank pins nothing either.
 fn judgeAmbiguityCandidate(
     self: *Self,
     candidate: AmbiguityCandidate,
     resolved_var: Var,
     resolved_rank: Rank,
     constraints_range: StaticDispatchConstraint.SafeList.Range,
-    lambda_floor: usize,
 ) Allocator.Error!void {
     // An unpinned row tail is closed by its row default, and the empty row
     // satisfies every constraint this one carries.
@@ -20595,30 +20568,37 @@ fn judgeAmbiguityCandidate(
     }
 
     // A generalized constrained function value can outlive this judgment even
-    // when a temporary scheme copy is absent from the current outer root. Its
-    // future caller can pin receivers that occur in the function's arguments.
-    // Result-only receivers do not qualify here: they must escape through the
-    // enclosing scheme interface (covered by the sets below), which distinguishes
-    // a generic wrapper from a discarded Json.parse result.
+    // when a temporary scheme copy is absent from the current outer root. A
+    // future call of it can pin a receiver that is one of the function's
+    // argument types: the call supplies a value of exactly that type, and a
+    // value of a type nothing determines exists only where a dispatch that is
+    // judged on its own produced it. A use that is a call's callee has no
+    // future call: its arguments are the ones this call supplies, so it is
+    // judged by the sets below. A receiver that is only a component of an
+    // argument's type does not qualify either: the argument can leave it open
+    // (an empty list, an `Err`, a function), as `Iter.sum(List.iter(xs))`
+    // does when `xs` is empty. Result-only receivers must escape through the
+    // enclosing scheme interface (covered by the sets below), which
+    // distinguishes a generic wrapper from a discarded Json.parse result.
+    const use_is_called = selection != null and self.calleeUseConsumer(selection.?.constraint.fn_var) != null;
     if (!candidate.requires_current_resolution and
         only_where_clause_contracts and
+        !use_is_called and
         resolved_rank == .generalized and
         candidate.source == .instantiation and
-        try self.instantiationArgumentsCanPin(candidate.instantiation_expr.get(), resolved_var))
+        self.receiverIsInstantiatedArgument(candidate.instantiation_expr.get(), resolved_var))
     {
         return;
     }
 
-    const strict = candidate.requires_current_resolution or
-        (selection != null and
-            selection.?.is_instantiated_where_clause and
-            selection.?.where_dispatch_use != null);
-    const pinnable = if (strict)
+    const contract = selection != null and selection.?.is_instantiated_where_clause;
+    const pinnable = if (candidate.requires_current_resolution or
+        (contract and selection.?.where_dispatch_use != null))
         self.external_pinnable.contains(resolved_var)
     else if (self.pinnable_vars.contains(resolved_var))
         true
-    else if (selection != null and selection.?.is_instantiated_where_clause)
-        try self.siteLambdaParamsCanPin(candidate.instantiation_expr.get(), lambda_floor, resolved_var)
+    else if (contract)
+        false
     else
         self.lambda_param_pinnable.contains(resolved_var);
     if (pinnable) return;
@@ -20662,52 +20642,19 @@ fn isFinalCodecInstanceCopy(self: *Self, resolved_var: Var) bool {
     return false;
 }
 
-/// Whether a parameter of a lambda whose body holds `site` reaches
-/// `resolved_var`, among the lambdas from `lambda_floor` on. The use at the
-/// site runs only when such a lambda is called, and that call is still
-/// outside the checked body, so its parameters can still pin the receiver. A
-/// site no lambda body holds, or a candidate with no site, has no such
-/// lambda.
-fn siteLambdaParamsCanPin(
-    self: *Self,
-    site: ?CIR.Expr.Idx,
-    lambda_floor: usize,
-    resolved_var: Var,
-) Allocator.Error!bool {
-    const expr_idx = site orelse return false;
-    var enclosing = self.expr_lambda_scopes.items[nodeSlot(expr_idx)];
-    var reached = self.reach_marks.acquire();
-    defer self.reach_marks.release(&reached);
-    while (enclosing.get()) |lambda_idx| {
-        // An enclosing lambda is recorded before every lambda its body holds,
-        // so the chain only moves to earlier entries.
-        const position: usize = @backingInt(lambda_idx);
-        if (position < lambda_floor) return false;
-        const lambda = self.checked_lambdas.items[position];
-        for (self.cir.store.slicePatterns(lambda.args)) |pattern_idx| {
-            try self.collectReachableVars(ModuleEnv.varFrom(pattern_idx), &reached);
-        }
-        if (reached.contains(resolved_var)) return true;
-        std.debug.assert(lambda.enclosing.get() == null or @backingInt(lambda.enclosing.get().?) < position);
-        enclosing = lambda.enclosing;
-    }
-    return false;
-}
-
-fn instantiationArgumentsCanPin(
+/// Whether `resolved_var` is itself one of the argument types of the function
+/// the instantiation at `instantiation_expr` produced.
+fn receiverIsInstantiatedArgument(
     self: *Self,
     instantiation_expr: ?CIR.Expr.Idx,
     resolved_var: Var,
-) Allocator.Error!bool {
+) bool {
     const expr_idx = instantiation_expr orelse return false;
     const func = self.functionTypeFromVar(ModuleEnv.varFrom(expr_idx)) orelse return false;
-
-    var reached = self.reach_marks.acquire();
-    defer self.reach_marks.release(&reached);
     for (self.types.sliceVars(func.args)) |arg| {
-        try self.collectReachableVars(arg, &reached);
+        if (self.types.resolveVar(arg).var_ == resolved_var) return true;
     }
-    return reached.contains(resolved_var);
+    return false;
 }
 
 /// The generalization-time ambiguity rule. Runs immediately after a
@@ -20764,11 +20711,11 @@ fn judgeAmbiguityCandidatesAtGeneralizationMultiRoot(
             }
             try self.finishAmbiguityPinnableSets(
                 self.open_literal_vars.items[self.open_literal_vars_def_start..],
-                self.checked_lambdas.items[self.checked_lambdas_def_start..],
+                self.checked_lambda_params.items[self.checked_lambda_params_def_start..],
             );
             sets_built = true;
         }
-        try self.judgeAmbiguityCandidate(candidate.*, resolved.var_, resolved.desc.rank, constraints_range, self.checked_lambdas_def_start);
+        try self.judgeAmbiguityCandidate(candidate.*, resolved.var_, resolved.desc.rank, constraints_range);
     }
 }
 
@@ -20807,7 +20754,10 @@ fn judgeResidualAmbiguityCandidates(self: *Self) Allocator.Error!void {
             try self.addAmbiguityPinnableRoot(def_var, def_var);
         }
     }
-    try self.finishAmbiguityPinnableSets(self.open_literal_vars.items, self.checked_lambdas.items);
+    try self.finishAmbiguityPinnableSets(
+        self.open_literal_vars.items,
+        self.checked_lambda_params.items,
+    );
 
     for (self.ambiguity_candidates.items[start..end]) |*candidate| {
         if (candidate.judged) continue;
@@ -20815,7 +20765,7 @@ fn judgeResidualAmbiguityCandidates(self: *Self) Allocator.Error!void {
         const resolved = self.types.resolveVar(candidate.var_);
         const constraints_range = contentConstraintRange(resolved.desc.content) orelse continue;
         if (constraints_range.len() == 0) continue;
-        try self.judgeAmbiguityCandidate(candidate.*, resolved.var_, resolved.desc.rank, constraints_range, 0);
+        try self.judgeAmbiguityCandidate(candidate.*, resolved.var_, resolved.desc.rank, constraints_range);
     }
     self.ambiguity_candidates_residual_checked = end;
 }
@@ -23027,8 +22977,7 @@ const DefActivity = struct {
     const SavedDefState = struct {
         checking_executable_root: bool,
         ambiguity_candidates_def_start: usize,
-        checked_lambdas_def_start: usize,
-        open_lambda: collections.OptionalId(CheckedLambdaIdx),
+        checked_lambda_params_def_start: usize,
         open_literal_vars_def_start: usize,
         enclosing_func_name: ?Ident.Idx,
         exhaustiveness_scope: ?ExhaustivenessContext.Scope,
@@ -23052,8 +23001,7 @@ const DefActivity = struct {
         if (saved.exhaustiveness_scope) |scope| scope.leave();
         checker.enclosing_func_name = saved.enclosing_func_name;
         checker.open_literal_vars_def_start = saved.open_literal_vars_def_start;
-        checker.checked_lambdas_def_start = saved.checked_lambdas_def_start;
-        checker.open_lambda = saved.open_lambda;
+        checker.checked_lambda_params_def_start = saved.checked_lambda_params_def_start;
         checker.ambiguity_candidates_def_start = saved.ambiguity_candidates_def_start;
         checker.checking_executable_root = saved.checking_executable_root;
         state.saved = null;
@@ -23096,20 +23044,14 @@ fn beginDef(self: *Self, state: *DefActivity, env: *Env) std.mem.Allocator.Error
     // dispatch obligation can nest another group's defs at a boundary.
     const saved_ambiguity_candidates_def_start = self.ambiguity_candidates_def_start;
     self.ambiguity_candidates_def_start = self.ambiguity_candidates.items.len;
-    const saved_checked_lambdas_def_start = self.checked_lambdas_def_start;
-    self.checked_lambdas_def_start = self.checked_lambdas.items.len;
+    const saved_checked_lambda_params_def_start = self.checked_lambda_params_def_start;
+    self.checked_lambda_params_def_start = self.checked_lambda_params.items.len;
     const saved_open_literal_vars_def_start = self.open_literal_vars_def_start;
     self.open_literal_vars_def_start = self.open_literal_vars.items.len;
-    // This activity checks module-level definitions, which no lambda body
-    // holds, even when a forward reference checks one while a lambda body is
-    // open.
-    const saved_open_lambda = self.open_lambda;
-    self.open_lambda = .none;
     state.saved = .{
         .checking_executable_root = saved_checking_executable_root,
         .ambiguity_candidates_def_start = saved_ambiguity_candidates_def_start,
-        .checked_lambdas_def_start = saved_checked_lambdas_def_start,
-        .open_lambda = saved_open_lambda,
+        .checked_lambda_params_def_start = saved_checked_lambda_params_def_start,
         .open_literal_vars_def_start = saved_open_literal_vars_def_start,
         .enclosing_func_name = self.enclosing_func_name,
         .exhaustiveness_scope = null,
@@ -33722,7 +33664,6 @@ fn beginExprCheckFrame(
     // parent after the expression has checked successfully.
     self.call_operand_type_error_exprs.items[nodeSlot(expr_idx)] = false;
     _ = self.retired_operand_sequences.remove(expr_idx);
-    self.expr_lambda_scopes.items[nodeSlot(expr_idx)] = self.open_lambda;
 
     // Consume the call-position flags. Value-producing wrappers explicitly
     // forward them only to the child that supplies their result.
@@ -34900,9 +34841,9 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
         },
         .e_hosted_lambda => |lambda| {
             self.markCurrentHoistObservableEffect();
-            // Record the parameters for the pinning frontier and parameter
-            // exhaustiveness (see `checked_lambdas`).
-            _ = try self.recordCheckedLambda(lambda.args);
+            // Record the parameter span for the end-of-check pinnable
+            // collection (see `checked_lambda_params`).
+            try self.checked_lambda_params.append(self.gpa, lambda.args);
 
             // For hosted lambda expressions, the type comes from the annotation.
             // This is similar to e_anno_only - the implementation is provided by the host.
@@ -37085,10 +37026,6 @@ const LambdaCheck = struct {
     effect_dependencies_start: ?usize = null,
     /// `match_tag_patterns`' length when the body's check began.
     match_tag_patterns_start: usize = 0,
-    /// This lambda's position in `checked_lambdas`.
-    checked_lambda: CheckedLambdaIdx = undefined,
-    /// The `open_lambda` this lambda's body replaced while it is checked.
-    saved_open_lambda: ?collections.OptionalId(CheckedLambdaIdx) = null,
 };
 
 fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
@@ -37101,7 +37038,6 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
     const body_var = ModuleEnv.varFrom(lambda.body);
 
     if (child_does_fx) |body_does_fx| {
-        self.leaveLambdaBody(state);
         self.restoreCallPosition(state.saved_call_position.?);
         state.saved_call_position = null;
         if (state.mb_anno_func) |expected_func| {
@@ -37208,9 +37144,9 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
 
     state.lambda_expr = expr_idx;
 
-    // Record the parameters for the pinning frontier and parameter
-    // exhaustiveness (see `checked_lambdas`).
-    state.checked_lambda = try self.recordCheckedLambda(lambda.args);
+    // Record the parameter span for the end-of-check pinnable collection
+    // (see `checked_lambda_params`).
+    try self.checked_lambda_params.append(self.gpa, lambda.args);
 
     // Then, even if we have an expected type, it may not actually be a function
     state.mb_anno_func = blk: {
@@ -37372,8 +37308,6 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
     // The body's value is this function's result, so a lambda there is
     // consumed by this function and takes no scheme of its own.
     state.saved_call_position = self.scopeChildCallPosition(false, false, true);
-    state.saved_open_lambda = self.open_lambda;
-    self.open_lambda = .some(state.checked_lambda);
     child_request.* = .{
         .expr = lambda.body,
         .expected = if (state.mb_anno_func) |expected_func|
@@ -37387,7 +37321,6 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
 /// Release everything a lambda holds while its body is checked, in the
 /// reverse order it was acquired.
 fn releaseLambdaCheck(self: *Self, state: *LambdaCheck) void {
-    self.leaveLambdaBody(state);
     if (state.effect_dependencies_start) |effect_dependencies_start| {
         const popped = self.function_effect_dependency_frame_starts.pop() orelse
             base.invariant("type checker invariant violated: closing the function-effect frame starting at {d} but no function-effect frame is open", .{effect_dependencies_start});
@@ -37430,23 +37363,6 @@ fn pushLambdaArgVars(self: *Self, args: CIR.Pattern.Span) Allocator.Error!u32 {
     errdefer self.scratch_vars.clearFrom(top);
     for (0..args.span.len) |i| try self.scratch_vars.append(lambdaArgVar(self, args, i));
     return top;
-}
-
-/// Restore the `open_lambda` this lambda's body replaced, once its body is no
-/// longer being checked.
-fn leaveLambdaBody(self: *Self, state: *LambdaCheck) void {
-    if (state.saved_open_lambda) |saved| {
-        std.debug.assert(self.open_lambda == collections.OptionalId(CheckedLambdaIdx).some(state.checked_lambda));
-        self.open_lambda = saved;
-        state.saved_open_lambda = null;
-    }
-}
-
-/// Record a checked lambda's parameters, held by the open lambda body.
-fn recordCheckedLambda(self: *Self, args: CIR.Pattern.Span) Allocator.Error!CheckedLambdaIdx {
-    const idx: CheckedLambdaIdx = @fromBackingInt(@intCast(self.checked_lambdas.items.len));
-    try self.checked_lambdas.append(self.gpa, .{ .args = args, .enclosing = self.open_lambda });
-    return idx;
 }
 
 fn abortLambdaCheck(self: *Self, state: *LambdaCheck) void {
@@ -41148,8 +41064,8 @@ fn checkPatternExhaustiveness(
 /// `resumeMatchCheck`; this closes the same gap for parameter patterns, which were
 /// previously type-checked but never checked for exhaustiveness.
 fn reportNonExhaustiveLambdaParams(self: *Self, env: *Env) std.mem.Allocator.Error!void {
-    for (self.checked_lambdas.items) |lambda| {
-        for (self.cir.store.slicePatterns(lambda.args)) |pattern_idx| {
+    for (self.checked_lambda_params.items) |arg_span| {
+        for (self.cir.store.slicePatterns(arg_span)) |pattern_idx| {
             try self.checkPatternExhaustivenessWithoutValue(pattern_idx, env);
         }
     }

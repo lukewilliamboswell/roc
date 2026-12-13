@@ -1,6 +1,6 @@
 # META
 ~~~ini
-description=A use outside a callback that leaves its receiver unresolved is rejected even when the callback's parameter shares the receiver; a dispatch the callback's body holds stays pinnable by its parameter
+description=A body-required contract whose receiver only a lambda parameter reaches is rejected, inside or outside the lambda; a method call on a value stays pinnable by the lambda's parameter
 type=file
 ~~~
 # SOURCE
@@ -14,9 +14,12 @@ parse_explicit = |text| Json.parse(text).map_ok(|l| List.drop_last(l, 1))
 ignore = |_f| 0
 
 never_called = ignore(|x| x.to_str())
+
+never_called_contract = ignore(|v| Json.to_str(v))
 ~~~
 # EXPECTED
 MISSING METHOD - static_dispatch_unresolved_through_callback.md:2:24:2:34
+MISSING METHOD - static_dispatch_unresolved_through_callback.md:11:36:11:47
 # PROBLEMS
 ~~~clojure
 (reports
@@ -46,6 +49,33 @@ MISSING METHOD - static_dispatch_unresolved_through_callback.md:2:24:2:34
 		(document
 			(source-region (file "static_dispatch_unresolved_through_callback.md") (start 2 24) (end 2 34) (annotation error) (line-text "parse_dropped = |text| Json.parse(text).map_ok(|l| l.drop_last(1))"))
 			(line-break)
+			(reflow "Using the value somewhere that requires a specific type, or annotating it, will give it one.")))
+	(report
+		(severity runtime_error)
+		(title "Missing Method")
+		(region (start 11 36) (end 11 47))
+		(headline
+			(reflow "This")
+			(reflow " ")
+			(annotated code "encoder_for")
+			(reflow " ")
+			(reflow "call is on")
+			(reflow " ")
+			(reflow "a value of type")
+			(reflow " ")
+			(annotated code "a")
+			(reflow ",")
+			(reflow " ")
+			(reflow "which never resolved to a concrete type,")
+			(reflow " ")
+			(reflow "so it has no")
+			(reflow " ")
+			(annotated code "encoder_for")
+			(reflow " ")
+			(reflow "method."))
+		(document
+			(source-region (file "static_dispatch_unresolved_through_callback.md") (start 11 36) (end 11 47) (annotation error) (line-text "never_called_contract = ignore(|v| Json.to_str(v))"))
+			(line-break)
 			(reflow "Using the value somewhere that requires a specific type, or annotating it, will give it one."))))
 ~~~
 # TOKENS
@@ -56,6 +86,7 @@ LowerIdent,OpColon,UpperIdent,OpArrow,UpperIdent,NoSpaceOpenRound,UpperIdent,NoS
 LowerIdent,OpAssign,OpBar,LowerIdent,OpBar,UpperIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,NoSpaceDotLowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,UpperIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,LowerIdent,Comma,Int,CloseRound,CloseRound,
 LowerIdent,OpAssign,OpBar,NamedUnderscore,OpBar,Int,
 LowerIdent,OpAssign,LowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,LowerIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,CloseRound,CloseRound,
+LowerIdent,OpAssign,LowerIdent,NoSpaceOpenRound,OpBar,LowerIdent,OpBar,UpperIdent,NoSpaceDotLowerIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseRound,
 EndOfFile,
 ~~~
 # PARSE
@@ -142,7 +173,17 @@ EndOfFile,
 					(e-method-call (method ".to_str")
 						(receiver
 							(e-ident (raw "x")))
-						(args)))))))
+						(args)))))
+		(s-decl
+			(p-ident (raw "never_called_contract"))
+			(e-apply
+				(e-ident (raw "ignore"))
+				(e-lambda
+					(args
+						(p-ident (raw "v")))
+					(e-apply
+						(e-ident (raw "Json.to_str"))
+						(e-ident (raw "v"))))))))
 ~~~
 # FORMATTED
 ~~~roc
@@ -156,9 +197,9 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "text")))
-			(e-dispatch-call (method "map_ok") (constraint-fn-var 324)
+			(e-dispatch-call (method "map_ok") (constraint-fn-var 333)
 				(receiver
-					(e-call (constraint-fn-var 322)
+					(e-call (constraint-fn-var 331)
 						(e-runtime-error (tag "erroneous_value_expr"))
 						(e-lookup-local
 							(p-assign (ident "text")))))
@@ -166,7 +207,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "l")))
-						(e-dispatch-call (method "drop_last") (constraint-fn-var 335)
+						(e-dispatch-call (method "drop_last") (constraint-fn-var 344)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "l"))))
@@ -186,9 +227,9 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "text")))
-			(e-dispatch-call (method "map_ok") (constraint-fn-var 353)
+			(e-dispatch-call (method "map_ok") (constraint-fn-var 362)
 				(receiver
-					(e-call (constraint-fn-var 351)
+					(e-call (constraint-fn-var 360)
 						(e-lookup-external
 							(builtin))
 						(e-lookup-local
@@ -197,7 +238,7 @@ NO CHANGE
 					(e-lambda
 						(args
 							(p-assign (ident "l")))
-						(e-call (constraint-fn-var 372)
+						(e-call (constraint-fn-var 381)
 							(e-lookup-external
 								(builtin))
 							(e-lookup-local
@@ -220,17 +261,29 @@ NO CHANGE
 			(e-num (value "0"))))
 	(d-let
 		(p-assign (ident "never_called"))
-		(e-call (constraint-fn-var 467)
+		(e-call (constraint-fn-var 476)
 			(e-lookup-local
 				(p-assign (ident "ignore")))
 			(e-lambda
 				(args
 					(p-assign (ident "x")))
-				(e-dispatch-call (method "to_str") (constraint-fn-var 466)
+				(e-dispatch-call (method "to_str") (constraint-fn-var 475)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "x"))))
-					(args))))))
+					(args)))))
+	(d-let
+		(p-assign (ident "never_called_contract"))
+		(e-call (constraint-fn-var 504)
+			(e-lookup-local
+				(p-assign (ident "ignore")))
+			(e-lambda
+				(args
+					(p-assign (ident "v")))
+				(e-call (constraint-fn-var 503)
+					(e-runtime-error (tag "erroneous_value_expr"))
+					(e-lookup-local
+						(p-assign (ident "v"))))))))
 ~~~
 # TYPES
 ~~~clojure
@@ -239,10 +292,12 @@ NO CHANGE
 		(patt (type "Str -> Try(List(U64), [InvalidJson(Str)])"))
 		(patt (type "Str -> Try(List(U64), [InvalidJson(Str)])"))
 		(patt (type "_arg -> c where [c.from_numeral : Numeral -> Try(c, [InvalidNumeral(Str)])]"))
+		(patt (type "Dec"))
 		(patt (type "Dec")))
 	(expressions
 		(expr (type "Str -> Try(List(U64), [InvalidJson(Str)])"))
 		(expr (type "Str -> Try(List(U64), [InvalidJson(Str)])"))
 		(expr (type "_arg -> c where [c.from_numeral : Numeral -> Try(c, [InvalidNumeral(Str)])]"))
+		(expr (type "Dec"))
 		(expr (type "Dec"))))
 ~~~
