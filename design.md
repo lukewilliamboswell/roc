@@ -24928,6 +24928,42 @@ value cannot gain an owner from a later use. A receiver that occurs only in a
 body-local result discarded directly or through local aliases is not in that
 frontier and is therefore statically unreachable during checking.
 
+Which lambda parameters are in that frontier depends on whether the obligation
+needs a value of its receiver's type. A dispatch on a value (a method call, an
+operator, a structural component of one, or such a requirement a use copied)
+cannot run until that value exists, and a value of a type only a lambda's
+parameter reaches exists only once a call to the lambda supplies one. Any
+parameter of a lambda the definition checked therefore pins it, wherever its
+site is: in `combine(Baz, Baz, |a, b| a + b) == Baz` the `is_eq` the `==`
+derives for the callback's result stays pinnable, and in
+`ignore(|x| x.to_str())` a lambda nothing calls leaves the dispatch statically
+unreachable, classified by its parameter's sealed default. A body-required
+`where` contract a use copies is different: the scheme's body can dispatch on
+the type alone (`Json.parse` calls `Shape.parser_for`), so the use runs
+whenever it is evaluated, with no value of the receiver's type. Only a
+parameter of a lambda whose body holds that use pins it, because the use then
+runs only when the lambda is called; a use outside the lambda runs whether or
+not the lambda is ever called. In
+
+```roc
+parse : Str -> Try(List(U64), [InvalidJson(Str)])
+parse = |text| Json.parse(text).map_ok(|l| l.drop_last(1))
+```
+
+the `Json.parse` use copies its body-required `parser_for` contract onto the
+`Ok` payload's variable, which `l` shares. The annotation fixes only what
+`drop_last` returns, and a method call resolves from its receiver, never from
+its result, so nothing gives the variable a type. The use is outside the
+lambda, so `l` does not pin it: the use is reported as a missing method at
+`Json.parse`, exactly as the same function written with `match` is, instead
+of running `parser_for` on a type with no owner. Checking records, for each
+checked expression, the lambda whose body holds it (`expr_lambda_scopes`), and
+for each lambda the lambda whose body holds it (`checked_lambdas`), so the
+judgment reads the lambdas enclosing a use directly
+(`Check.siteLambdaParamsCanPin`). Pinned by
+`src/check/test/lambda_param_pinning_frontier_test.zig` and the snapshot
+`static_dispatch_unresolved_through_callback`.
+
 An explicit zero-argument root request is called by its compilation consumer.
 Its direct body is therefore not a future-call frontier: a body-required
 receiver at a direct call edge there must resolve during checking. Passing a
